@@ -8,6 +8,11 @@ from schemas import AnnouncementTone
 
 
 class WorkflowState(TypedDict, total=False):
+    thread_id: str
+    original_record: dict[str, str]
+    original_record_hash: str
+    base_approved_revision: int
+    candidate_record: dict[str, str] | None
     record: dict[str, str]
     record_hash: str
     initial_draft: str | None
@@ -19,3 +24,5 @@ class WorkflowState(TypedDict, total=False):
     auto_revisions: int
     final_status: str
     next_route: str
+    approved_record_revision: int | None
+    approval_timestamp: str | None

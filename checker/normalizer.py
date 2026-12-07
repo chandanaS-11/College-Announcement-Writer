@@ -15,6 +15,7 @@ _MONTH = (
 _DATE_PATTERNS = (
     re.compile(rf"\b(\d{{1,2}})\s+({_MONTH})\s*,?\s*((?:19|20)\d{{2}})\b", re.I),
     re.compile(rf"\b({_MONTH})\s+(\d{{1,2}}),?\s*((?:19|20)\d{{2}})\b", re.I),
+    re.compile(r"\b((?:19|20)\d{2})-(\d{2})-(\d{2})\b"),
 )
 _TIME = r"\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)"
 _TIME_RANGE = re.compile(rf"\b({_TIME})\s*(?:to|until|through|[-\u2013\u2014])\s*({_TIME})\b", re.I)
@@ -40,8 +41,13 @@ def _date_matches(text: str) -> list[tuple[int, int, str]]:
         for match in pattern.finditer(text):
             if pattern is _DATE_PATTERNS[0]:
                 canonical = _canonical_date(match.group(1), match.group(2), match.group(3))
-            else:
+            elif pattern is _DATE_PATTERNS[1]:
                 canonical = _canonical_date(match.group(2), match.group(1), match.group(3))
+            else:
+                try:
+                    canonical = datetime.strptime(match.group(0), "%Y-%m-%d").date().isoformat()
+                except ValueError:
+                    canonical = None
             if canonical:
                 matches.append((match.start(), match.end(), canonical))
     return sorted(matches)
@@ -108,7 +114,7 @@ def extract_facts(draft: str, record: EventRecord) -> dict[str, str | None]:
     deadline_match: tuple[int, int, str] | None = None
     for match in date_matches:
         preceding = text[max(0, match[0] - 45) : match[0]].casefold()
-        if re.search(r"register(?:ed|ing)?|registration|sign\s*up", preceding):
+        if re.search(r"register(?:ed|ing)?|registration|deadline|sign\s*up", preceding):
             deadline_match = match
     main_date = next((match for match in date_matches if match != deadline_match), None)
 
@@ -179,3 +185,92 @@ def expected_facts(record: EventRecord) -> dict[str, str]:
         "entry_fee": normalize_fee(record.entry_fee) or record.entry_fee,
         "registration_deadline": deadline,
     }
+
+
+def extract_candidate_record_from_draft(
+    draft: str,
+    fallback: EventRecord,
+) -> EventRecord:
+    """Extract structured candidate event fields from edited draft text."""
+    text = re.sub(r"[*_`]", "", unicodedata.normalize("NFKC", draft))
+
+    labeled_name = re.search(r"\bevent(?:\s+name)?\s*[:\-]\s*([^\n]+)", text, re.I)
+    heading_name = re.search(r"^\s*#{1,6}\s*(.+?)\s*$", text, re.M)
+    event_name = (
+        labeled_name.group(1).strip()
+        if labeled_name and labeled_name.group(1).strip()
+        else (
+            heading_name.group(1).strip()
+            if heading_name and heading_name.group(1).strip()
+            else fallback.event_name
+        )
+    )
+
+    date_matches = _date_matches(text)
+    deadline_match: tuple[int, int, str] | None = None
+    for match in date_matches:
+        preceding = text[max(0, match[0] - 45) : match[0]].casefold()
+        if re.search(r"register(?:ed|ing)?|registration|deadline|sign\s*up", preceding):
+            deadline_match = match
+    main_date = next((match for match in date_matches if match != deadline_match), None)
+
+    event_date = (
+        text[main_date[0] : main_date[1]].strip()
+        if main_date
+        else fallback.date
+    )
+    deadline_date = (
+        text[deadline_match[0] : deadline_match[1]].strip()
+        if deadline_match
+        else fallback.registration_deadline
+    )
+
+    range_match = _TIME_RANGE.search(text)
+    if range_match:
+        start_time = normalize_time(range_match.group(1)) or fallback.start_time
+        end_time = normalize_time(range_match.group(2)) or fallback.end_time
+    else:
+        tokens = [normalize_time(m.group(0)) for m in _TIME_TOKEN.finditer(text)]
+        tokens = [t for t in tokens if t]
+        if len(tokens) >= 2:
+            start_time, end_time = tokens[0], tokens[1]
+        else:
+            start_time, end_time = fallback.start_time, fallback.end_time
+
+    venue_match = re.search(r"\bvenue\s*[:\-]\s*([^\n]+)", text, re.I)
+    if venue_match and venue_match.group(1).strip():
+        venue = venue_match.group(1).strip().rstrip(".,;")
+    else:
+        venue = fallback.venue
+        for at_match in reversed(list(re.finditer(r"\bat\s+([^\n,;.]+)", text, re.I))):
+            candidate_venue = at_match.group(1).strip()
+            if candidate_venue and not re.fullmatch(_TIME, candidate_venue, re.I):
+                venue = candidate_venue
+                break
+
+    fee_label = re.search(
+        r"\b(?:entry\s+fee|registration\s+fee|fee|admission)\s*[:\-]\s*([^\n]+)",
+        text,
+        re.I,
+    )
+    entry_fee = fallback.entry_fee
+    if fee_label and fee_label.group(1).strip():
+        raw_fee = fee_label.group(1).strip().rstrip(".,;")
+        normalized = normalize_fee(raw_fee)
+        entry_fee = normalized if normalized == "Free" else raw_fee
+    else:
+        extracted = extract_facts(draft, fallback)
+        if extracted["entry_fee"]:
+            entry_fee = extracted["entry_fee"]
+
+    candidate = EventRecord(
+        event_name=event_name,
+        date=event_date,
+        start_time=start_time,
+        end_time=end_time,
+        venue=venue,
+        entry_fee=entry_fee,
+        registration_deadline=deadline_date,
+    )
+    expected_facts(candidate)
+    return candidate

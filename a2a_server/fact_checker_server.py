@@ -27,7 +27,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from agents.fact_checker_agent import run_fact_check
-from config import A2A_HOST, A2A_LOG_PATH, A2A_PORT
+from config import A2A_HOST, A2A_LOG_PATH, A2A_PORT, A2A_URL
 from schemas import EventRecord
 
 
@@ -140,7 +140,7 @@ def build_agent_card() -> AgentCard:
         ),
         "supportedInterfaces": [
             {
-                "url": f"http://{A2A_HOST}:{A2A_PORT}/",
+                "url": f"{A2A_URL}/",
                 "protocolBinding": TransportProtocol.JSONRPC.value,
                 "protocolVersion": PROTOCOL_VERSION_CURRENT,
             }
@@ -168,6 +168,24 @@ async def _health(_: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "agent": "Official Event Fact Checker"})
 
 
+async def _root_info(_: Request) -> JSONResponse:
+    return JSONResponse(
+        {
+            "status": "ok",
+            "agent": "Official Event Fact Checker",
+            "message": (
+                "This is the standalone A2A Fact Checker server (JSON-RPC accepts POST /). "
+                "Open the Streamlit Coordinator UI at http://127.0.0.1:8501."
+            ),
+            "endpoints": {
+                "health": "/health",
+                "agent_card": "/.well-known/agent-card.json",
+                "jsonrpc": "POST /",
+            },
+        }
+    )
+
+
 def create_app() -> Starlette:
     card = build_agent_card()
     handler = DefaultRequestHandler(
@@ -176,6 +194,7 @@ def create_app() -> Starlette:
         agent_card=card,
     )
     routes = [
+        Route("/", _root_info, methods=["GET"]),
         Route("/health", _health, methods=["GET"]),
         *create_agent_card_routes(card),
         *create_jsonrpc_routes(handler, rpc_url="/"),

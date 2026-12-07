@@ -5,14 +5,16 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
-from config import WORKFLOW_DB_PATH
-from schemas import AnnouncementTone
+from checker.normalizer import expected_facts
+import config
+from schemas import AnnouncementTone, EventRecord
 from workflow.nodes import (
     a2a_fact_check_node,
     check_verdict_node,
@@ -24,14 +26,17 @@ from workflow.nodes import (
     writer_node,
     writer_revise_node,
 )
+from workflow.record_store import init_record_store
 from workflow.state import WorkflowState
 
 
-@lru_cache(maxsize=1)
-def get_graph() -> Any:
-    """Build the graph once and keep its SQLite checkpointer open for UI reruns."""
-    WORKFLOW_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(WORKFLOW_DB_PATH, check_same_thread=False)
+@lru_cache(maxsize=8)
+def _compiled_graph_for_db(db_path_str: str) -> Any:
+    """Build the graph once per DB path and keep its SQLite checkpointer open."""
+    db_path = Path(db_path_str)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    init_record_store(db_path)
+    connection = sqlite3.connect(db_path, check_same_thread=False)
     checkpointer = SqliteSaver(connection)
     checkpointer.setup()
 
@@ -72,6 +77,15 @@ def get_graph() -> Any:
     return builder.compile(checkpointer=checkpointer)
 
 
+def get_graph(db_path: Path | None = None) -> Any:
+    resolved = (db_path if db_path is not None else config.WORKFLOW_DB_PATH).resolve()
+    return _compiled_graph_for_db(str(resolved))
+
+
+def reset_graph_cache() -> None:
+    _compiled_graph_for_db.cache_clear()
+
+
 def thread_config(thread_id: str) -> dict[str, dict[str, str]]:
     return {"configurable": {"thread_id": thread_id}}
 
@@ -81,16 +95,60 @@ def start_workflow(
     initial_draft: str | None = None,
     tone: AnnouncementTone = "Professional",
     thread_id: str | None = None,
+    candidate_record: EventRecord | dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     thread_id = thread_id or str(uuid.uuid4())
-    config = thread_config(thread_id)
+    candidate_payload: dict[str, str] | None = None
+    if candidate_record is not None:
+        validated = EventRecord.model_validate(candidate_record)
+        expected_facts(validated)
+        candidate_payload = validated.model_dump(mode="json")
+
+    run_config = thread_config(thread_id)
     graph = get_graph()
-    graph.invoke({"initial_draft": initial_draft, "tone": tone}, config=config)
-    return thread_id, graph.get_state(config).values
+    graph.invoke(
+        {
+            "thread_id": thread_id,
+            "initial_draft": initial_draft,
+            "tone": tone,
+            "candidate_record": candidate_payload,
+        },
+        config=run_config,
+    )
+    return thread_id, graph.get_state(run_config).values
 
 
 def resume_workflow(thread_id: str, decision: dict[str, Any]) -> dict[str, Any]:
     graph = get_graph()
-    config = thread_config(thread_id)
-    graph.invoke(Command(resume=decision), config=config)
-    return graph.get_state(config).values
+    run_config = thread_config(thread_id)
+    graph.invoke(Command(resume=decision), config=run_config)
+    return graph.get_state(run_config).values
+
+
+def list_recent_threads(limit: int = 15, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return recent checkpointed workflow threads ordered by latest activity."""
+    resolved = db_path if db_path is not None else config.WORKFLOW_DB_PATH
+    graph = get_graph(resolved)
+    if not resolved.exists():
+        return []
+    with sqlite3.connect(resolved) as connection:
+        rows = connection.execute(
+            "SELECT thread_id FROM checkpoints GROUP BY thread_id "
+            "ORDER BY MAX(rowid) DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    summaries: list[dict[str, Any]] = []
+    for (thread_id,) in rows:
+        values = graph.get_state(thread_config(thread_id)).values or {}
+        if not values:
+            continue
+        summaries.append(
+            {
+                "thread_id": thread_id,
+                "final_status": values.get("final_status", "PENDING"),
+                "verdict": values.get("latest_report", {}).get("verdict", "PENDING"),
+                "tone": values.get("tone", "Professional"),
+                "revisions": len(values.get("revision_history", [])),
+            }
+        )
+    return summaries

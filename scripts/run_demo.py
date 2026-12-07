@@ -22,7 +22,7 @@ CONFLICTING_DRAFT = (
 def _passing_draft() -> str:
     record, _ = load_event_record(EVENT_RECORD_PATH)
     return (
-        f"Agentic AI Workshop. Date & time: {record.date}, {record.start_time} to "
+        f"{record.event_name}. Date & time: {record.date}, {record.start_time} to "
         f"{record.end_time}. Venue: {record.venue}. Entry fee: {record.entry_fee}. "
         f"Registration deadline: {record.registration_deadline}. Join us!"
     )

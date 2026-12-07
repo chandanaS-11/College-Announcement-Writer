@@ -81,11 +81,14 @@ def draft_announcement(
             "discrepancies_json": discrepancies or [],
         }
     )
-    invitation = str(result.raw).strip().strip('"')
+    lines = [
+        line.strip().strip('"').strip()
+        for line in str(result.raw).splitlines()
+        if line.strip().strip('"').strip()
+    ]
+    invitation = lines[0] if lines else ""
     if not invitation:
         raise RuntimeError("The local Writer returned an empty invitation.")
-    if "\n" in invitation:
-        invitation = invitation.splitlines()[0].strip()
 
     event_date = normalize_date(record.date)
     if not event_date:

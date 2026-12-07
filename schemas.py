@@ -66,6 +66,46 @@ class RevisionEntry(BaseModel):
     a2a_request_id: str
 
 
+class CurrentApprovedRecord(BaseModel):
+    """Latest coordinator-approved event record persisted across workflows."""
+
+    model_config = ConfigDict(frozen=True)
+
+    revision_number: int = Field(ge=0)
+    record: EventRecord
+    record_hash: str
+    updated_at: str | None = None
+    approved_announcement: str | None = None
+    source_thread_id: str | None = None
+    a2a_request_id: str | None = None
+
+
+class ApprovedRecordRevision(BaseModel):
+    """Immutable audit entry created each time a passing announcement is approved."""
+
+    model_config = ConfigDict(frozen=True)
+
+    revision_number: int = Field(ge=1)
+    previous_record: EventRecord
+    approved_record: EventRecord
+    approved_record_hash: str
+    approval_timestamp: str
+    approved_announcement: str
+    thread_id: str
+    a2a_request_id: str
+
+
+def canonical_record_hash(record: EventRecord) -> str:
+    """Return a deterministic SHA-256 hash of a validated EventRecord."""
+    canonical = json.dumps(
+        record.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def load_event_record(path: Path) -> tuple[EventRecord, str]:
     """Load, validate, and hash the exact authoritative JSON bytes."""
     try:

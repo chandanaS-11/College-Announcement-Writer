@@ -126,7 +126,7 @@ def verify_over_a2a(
 async def health_check() -> tuple[bool, str]:
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(A2A_TIMEOUT_SECONDS)
+            timeout=httpx.Timeout(min(A2A_TIMEOUT_SECONDS, 5.0))
         ) as http:
             await _check_health(http)
             return True, f"A2A server healthy at {A2A_URL}"

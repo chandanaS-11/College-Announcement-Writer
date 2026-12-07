@@ -96,6 +96,7 @@ def test_regenerate_routes_edited_text_through_writer(
     state = {
         "record": record.model_dump(mode="json"),
         "record_hash": record_hash,
+        "tone": "Professional",
         "current_draft": "A checked draft.",
         "latest_report": FactCheckReport(
             request_id="unit-test",
@@ -108,12 +109,49 @@ def test_regenerate_routes_edited_text_through_writer(
     monkeypatch.setattr(
         nodes,
         "interrupt",
-        lambda _: {"decision": "REGENERATE", "edit_text": "My edited wording."},
+        lambda _: {
+            "decision": "REGENERATE",
+            "edit_text": "My edited wording.",
+            "tone": "Formal",
+        },
     )
 
     result = coordinator_approval_node(state)
 
     assert result["current_draft"] == "My edited wording."
+    assert result["tone"] == "Formal"
     assert result["auto_revisions"] == 0
     assert route_after_coordinator({**state, **result}) == "REGENERATE"
+
+
+def test_writer_extracts_first_non_empty_invitation_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agents import writer_agent
+
+    record, _ = load_event_record(EVENT_RECORD_PATH)
+
+    class FakeCrew:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def kickoff(self, inputs=None):
+            return SimpleNamespace(raw='"\nWe warmly invite you to join us!\nSecond line.')
+
+    monkeypatch.setattr(writer_agent, "Agent", lambda *a, **kw: object())
+    monkeypatch.setattr(writer_agent, "Task", lambda *a, **kw: object())
+    monkeypatch.setattr(writer_agent, "Crew", FakeCrew)
+
+    draft = writer_agent.draft_announcement(record, tone="Formal")
+    assert draft.endswith("We warmly invite you to join us!")
+    assert "Second line." not in draft
+
+
+def test_agent_card_uses_configured_a2a_url() -> None:
+    from a2a_server.fact_checker_server import build_agent_card
+    from config import A2A_URL
+
+    card = build_agent_card()
+    assert card.supported_interfaces[0].url == f"{A2A_URL}/"
 

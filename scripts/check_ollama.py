@@ -10,29 +10,38 @@ import urllib.request
 from config import OLLAMA_BASE_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT_SECONDS
 
 
-def main() -> int:
+def check_ollama_ready(timeout: float | None = None) -> tuple[bool, str]:
+    """Check whether Ollama is reachable and the configured model is pulled."""
     model_name = OLLAMA_MODEL.split("/", 1)[-1]
+    effective_timeout = timeout if timeout is not None else min(OLLAMA_TIMEOUT_SECONDS, 10)
     try:
         with urllib.request.urlopen(
             f"{OLLAMA_BASE_URL}/api/tags",
-            timeout=min(OLLAMA_TIMEOUT_SECONDS, 10),
+            timeout=effective_timeout,
         ) as response:
             tags = json.load(response)
     except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-        print(
-            f"Ollama is not responding at {OLLAMA_BASE_URL}: {exc}\n"
+        return (
+            False,
+            f"Ollama is not responding at {OLLAMA_BASE_URL}: {exc}. "
             "Start Ollama, then run `ollama pull qwen2.5:3b`.",
-            file=sys.stderr,
         )
-        return 1
 
     installed = {model.get("name") for model in tags.get("models", [])}
     if model_name not in installed:
-        print(
-            f"Model {model_name!r} is not pulled in Ollama at {OLLAMA_BASE_URL}.\n"
+        return (
+            False,
+            f"Model {model_name!r} is not pulled in Ollama at {OLLAMA_BASE_URL}. "
             "Run `ollama pull qwen2.5:3b` and try again.",
-            file=sys.stderr,
         )
+    return True, f"Ollama ready at {OLLAMA_BASE_URL} ({model_name})"
+
+
+def main() -> int:
+    model_name = OLLAMA_MODEL.split("/", 1)[-1]
+    ready, message = check_ollama_ready()
+    if not ready:
+        print(message, file=sys.stderr)
         return 1
 
     payload = json.dumps(

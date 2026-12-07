@@ -12,8 +12,21 @@ from langgraph.types import Command, interrupt
 
 from a2a_server.a2a_client import verify_over_a2a
 from agents.writer_agent import draft_announcement
-from config import EVENT_RECORD_PATH, MAX_AUTO_REVISIONS
-from schemas import EventRecord, FactCheckReport, RevisionEntry, load_event_record
+from checker.normalizer import expected_facts
+import config
+from schemas import (
+    ANNOUNCEMENT_TONES,
+    EventRecord,
+    FactCheckReport,
+    RevisionEntry,
+    canonical_record_hash,
+    load_event_record,
+)
+from workflow.record_store import (
+    commit_approved_record,
+    get_current_approved_record,
+    get_original_record,
+)
 from workflow.state import WorkflowState
 
 
@@ -23,20 +36,34 @@ class RecordIntegrityError(RuntimeError):
 
 def assert_record_integrity(state: dict[str, Any]) -> None:
     record_hash = state.get("record_hash")
-    if not record_hash:
+    original_record_hash = state.get("original_record_hash")
+    if not record_hash and not original_record_hash:
         return
     try:
-        file_record, current_hash = load_event_record(EVENT_RECORD_PATH)
+        file_record, current_file_hash = load_event_record(config.EVENT_RECORD_PATH)
         state_record = EventRecord.model_validate(state.get("record"))
     except Exception as exc:
         raise RecordIntegrityError(f"Official record integrity check failed: {exc}") from exc
-    if current_hash != record_hash:
+
+    if original_record_hash and current_file_hash != original_record_hash:
+        raise RecordIntegrityError(
+            "Original event record SHA-256 changed during the workflow; aborting."
+        )
+    if not record_hash:
+        return
+
+    if record_hash == current_file_hash:
+        if state_record != file_record:
+            raise RecordIntegrityError(
+                "Workflow record state differs from the official event record; aborting."
+            )
+    elif canonical_record_hash(state_record) != record_hash:
+        if original_record_hash:
+            raise RecordIntegrityError(
+                "Workflow record state differs from the target event record; aborting."
+            )
         raise RecordIntegrityError(
             "Official event record SHA-256 changed during the workflow; aborting."
-        )
-    if state_record != file_record:
-        raise RecordIntegrityError(
-            "Workflow record state differs from the official event record; aborting."
         )
 
 
@@ -69,9 +96,25 @@ def integrity_guard(
 
 @integrity_guard
 def load_record_node(state: WorkflowState) -> dict[str, Any]:
-    record, record_hash = load_event_record(EVENT_RECORD_PATH)
+    original_record, original_hash = get_original_record()
+    current_approved = get_current_approved_record()
+    candidate = state.get("candidate_record")
+    working_record = (
+        EventRecord.model_validate(candidate)
+        if candidate is not None
+        else current_approved.record
+    )
+    expected_facts(working_record)
+    record_hash = (
+        original_hash
+        if working_record == original_record
+        else canonical_record_hash(working_record)
+    )
     return {
-        "record": record.model_dump(mode="json"),
+        "original_record": original_record.model_dump(mode="json"),
+        "original_record_hash": original_hash,
+        "base_approved_revision": current_approved.revision_number,
+        "record": working_record.model_dump(mode="json"),
         "record_hash": record_hash,
         "revision_history": [],
         "auto_revisions": 0,
@@ -99,7 +142,7 @@ def writer_node(state: WorkflowState) -> dict[str, Any]:
 def writer_revise_node(state: WorkflowState) -> dict[str, Any]:
     record = EventRecord.model_validate(state["record"])
     current_count = state.get("auto_revisions", 0)
-    if current_count >= MAX_AUTO_REVISIONS:
+    if current_count >= config.MAX_AUTO_REVISIONS:
         return {
             "final_status": "UNRESOLVED_DISCREPANCIES",
             "next_route": "STOP",
@@ -169,7 +212,7 @@ def check_verdict_node(state: WorkflowState) -> dict[str, Any]:
             "final_status": "NEEDS_REVIEW",
             "next_route": "APPROVAL",
         }
-    if state.get("auto_revisions", 0) < MAX_AUTO_REVISIONS:
+    if state.get("auto_revisions", 0) < config.MAX_AUTO_REVISIONS:
         return {
             "final_status": "REVISING",
             "next_route": "REVISE",
@@ -204,7 +247,7 @@ def coordinator_approval_node(state: WorkflowState) -> dict[str, Any]:
     action = str(decision.get("decision", "")).upper()
     if action == "APPROVE":
         assert_approval_allowed(state)
-        return {"final_status": "APPROVED", "next_route": "FINALIZE"}
+        return {"final_status": "APPROVING", "next_route": "FINALIZE"}
     if action == "REJECT":
         return {"final_status": "REJECTED", "next_route": "FINALIZE"}
     if action == "REQUEST_EDITS":
@@ -222,8 +265,12 @@ def coordinator_approval_node(state: WorkflowState) -> dict[str, Any]:
         edit_text = decision.get("edit_text", state["current_draft"])
         if not isinstance(edit_text, str) or not edit_text.strip():
             raise ValueError("Regeneration requires non-empty announcement text.")
+        requested_tone = decision.get("tone", state.get("tone", "Professional"))
+        if requested_tone not in ANNOUNCEMENT_TONES:
+            raise ValueError(f"Unsupported announcement tone: {requested_tone!r}")
         return {
             "current_draft": edit_text.strip(),
+            "tone": requested_tone,
             "auto_revisions": 0,
             "final_status": "REVISING",
             "next_route": "REGENERATE",
@@ -251,9 +298,22 @@ def assert_approval_allowed(state: dict[str, Any]) -> None:
 @integrity_guard
 def final_status_node(state: WorkflowState) -> dict[str, Any]:
     assert_record_integrity(state)
-    report = FactCheckReport.model_validate(state["latest_report"])
-    if state.get("final_status") == "APPROVED":
+    if state.get("final_status") in {"APPROVING", "APPROVED"}:
         assert_approval_allowed(state)
+        report = FactCheckReport.model_validate(state["latest_report"])
+        approved_record = EventRecord.model_validate(state["record"])
+        revision = commit_approved_record(
+            approved_record=approved_record,
+            approved_announcement=state["current_draft"],
+            report=report,
+            thread_id=state.get("thread_id", ""),
+            expected_original_hash=state.get("original_record_hash"),
+        )
+        return {
+            "final_status": "APPROVED",
+            "approved_record_revision": revision.revision_number,
+            "approval_timestamp": revision.approval_timestamp,
+        }
     return {"final_status": state["final_status"]}
 
 

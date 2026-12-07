@@ -3,7 +3,12 @@ from pathlib import Path
 import pytest
 
 from checker.comparator import compare_draft
-from checker.normalizer import normalize_date, normalize_fee, normalize_time
+from checker.normalizer import (
+    extract_candidate_record_from_draft,
+    normalize_date,
+    normalize_fee,
+    normalize_time,
+)
 from schemas import EventRecord, load_event_record
 
 RECORD_PATH = Path(__file__).parents[1] / "data" / "event_record.json"
@@ -91,3 +96,33 @@ def test_missing_record_field_is_a_validation_error(tmp_path: Path) -> None:
     record_path.write_text('{"event_name":"Missing venue"}', encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid official event record"):
         load_event_record(record_path)
+
+
+def test_deadline_label_without_registration_word_is_recognized() -> None:
+    draft = (
+        "Agentic AI Workshop on 20 November 2026 from 10 AM to 12 PM "
+        "at Seminar Hall 2. Entry fee is Free. Deadline: 18 November 2026."
+    )
+    result = compare_draft(official_record(), draft)
+    assert result.discrepancies == ()
+    assert result.extracted["registration_deadline"] == "2026-11-18"
+
+
+def test_extract_candidate_record_from_draft_preserves_edits() -> None:
+    edited_draft = (
+        "# Hackathon Event\n\n"
+        "**Event:**Hackathon Event\n"
+        "**Date & time:** 30 November 2026, 10:00 AM to 12:00 PM\n"
+        "**Venue:** Seminar Hall 3\n"
+        "**Entry fee:** ₹100\n"
+        "**Registration deadline:** 25 November 2026\n\n"
+        "Join us for coding!"
+    )
+    candidate = extract_candidate_record_from_draft(edited_draft, official_record())
+    assert candidate.event_name == "Hackathon Event"
+    assert candidate.date == "30 November 2026"
+    assert candidate.start_time == "10:00 AM"
+    assert candidate.end_time == "12:00 PM"
+    assert candidate.venue == "Seminar Hall 3"
+    assert candidate.entry_fee == "₹100"
+    assert candidate.registration_deadline == "25 November 2026"
